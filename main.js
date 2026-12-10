@@ -10,6 +10,11 @@ const zlib = require("zlib");
 let XLSX = null;
 try { XLSX = require("xlsx"); } catch (e) { /* reported to the UI when an import is attempted */ }
 
+/* "--service": headless server started by a Windows scheduled task at boot (before anyone signs in). It keeps its data in C:\ProgramData so it does not depend on a user profile. */
+const SERVICE = process.argv.indexOf("--service") >= 0;
+const SVC_DIR = path.join(process.env.ProgramData || "C:\\ProgramData", "QuotationManagement");
+const SVC_TASK = "QuotationManagementService";
+if (SERVICE) { try { fs.mkdirSync(SVC_DIR, { recursive: true }); app.setPath("userData", SVC_DIR); app.disableHardwareAcceleration(); } catch (e) {} }
 const HIDDEN = process.argv.indexOf("--hidden") >= 0;   // started by Windows at login: stay in the tray
 // Only one copy may run. A second launch must NOT start its own window/server (that was the "opens and closes in a second" flash):
 // it just hands over to the running copy (see "second-instance" below) and leaves.
@@ -885,6 +890,14 @@ function showSetup(error) {
   w.loadFile(path.join(APP_DIR, "setup.html"), error ? { query: { error } } : undefined);
 }
 
+async function bootService() {
+  cfg = loadCfg(); cfg.mode = "server";
+  try {
+    loadState(); loadUsers(); loadActivity();
+    for (let i = 0; ; i++) { try { await startServer(cfg.port); break; } catch (er) { if (i >= 30 || !er || er.code !== "EADDRINUSE") throw er; await new Promise((r) => setTimeout(r, 2000)); } }
+  } catch (e) { try { fs.appendFileSync(path.join(SVC_DIR, "service.log"), new Date().toISOString() + " " + (e && e.stack || e) + "\n"); } catch (x) {} app.exit(1); }
+}
+
 async function boot() {
   cfg = loadCfg();
   const w = createWindow();
@@ -918,12 +931,13 @@ async function boot() {
 const fromLocalFile = (e) => {
   const u = String((e.senderFrame && e.senderFrame.url) || "");
   if (u.indexOf("file:") === 0) return true;
+  if (cfg.viaService && u.indexOf("http://127.0.0.1:" + cfg.port + "/") === 0) return true;   // the window is a client of the Windows-service server on this same PC
   return cfg.mode === "server" && (u.indexOf("http://127.0.0.1:" + cfg.port + "/") === 0 || u.indexOf("http://" + selfHost() + ":" + cfg.port + "/") === 0);
 };
 
 ipcMain.handle("info:get", () => ({
-  mode: cfg.mode, port: cfg.port, host: cfg.host, background: !!cfg.background, remote: !!cfg.remote, tailscale: cfg.tailscale !== false, tsIps: tailscaleAddresses(), packaged: app.isPackaged,
-  ips: bindAddr() === "0.0.0.0" ? lanAddresses() : [bindAddr()], allIps: ownIps().filter((x) => x !== "127.0.0.1"), bind: bindAddr() === "0.0.0.0" ? "" : bindAddr(), dataFile: dataFile(), version: app.getVersion()
+  viaService: !!cfg.viaService, win: process.platform === "win32", mode: cfg.viaService ? "server" : cfg.mode, port: cfg.port, host: cfg.host, background: !!cfg.background, remote: !!cfg.remote, tailscale: cfg.tailscale !== false, tsIps: tailscaleAddresses(), packaged: app.isPackaged,
+  ips: (cfg.viaService || bindAddr() === "0.0.0.0") ? lanAddresses() : [bindAddr()], allIps: ownIps().filter((x) => x !== "127.0.0.1"), bind: bindAddr() === "0.0.0.0" ? "" : bindAddr(), dataFile: dataFile(), version: app.getVersion()
 }));
 
 ipcMain.handle("cfg:set", async (e, c) => {
@@ -1105,6 +1119,78 @@ ipcMain.handle("file:clip", (e, p) => new Promise((resolve) => {
 
 ipcMain.on("win:refocus", () => { try { if (win && !win.isDestroyed()) { win.blur(); win.focus(); win.webContents.focus(); } } catch (e) {} });
 
+/* ---------- Windows service (server runs at boot, before sign-in) ---------- */
+const SVC_FILES = ["config.json", "data.json", "users.json", "activity.json", "failed.json", "backup.key", "backups"];
+function copySvcData(from, to) {
+  fs.mkdirSync(to, { recursive: true });
+  SVC_FILES.forEach((n) => { try { const a = path.join(from, n); if (fs.existsSync(a)) fs.cpSync(a, path.join(to, n), { recursive: true, force: true }); } catch (e) {} });
+}
+const xmlEsc = (x) => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+/* runs a .cmd file with administrator rights (Windows shows the UAC question); resolves true when it was allowed and finished */
+function runElevated(cmdFile) {
+  return new Promise((resolve) => {
+    const q = String(cmdFile).replace(/'/g, "''");
+    require("child_process").execFile("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','\"" + q + "\"' -Verb RunAs -Wait -WindowStyle Hidden"], { windowsHide: true }, (err) => resolve(!err));
+  });
+}
+function svcUp(port) {
+  return new Promise((resolve) => {
+    const rq = http.get({ host: "127.0.0.1", port, path: "/api/auth/status", timeout: 2500 }, (r) => { r.resume(); resolve(r.statusCode > 0 && r.statusCode < 500); });
+    rq.on("error", () => resolve(false)); rq.on("timeout", () => { rq.destroy(); resolve(false); });
+  });
+}
+async function svcWait(port, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await svcUp(port)) return true; await new Promise((r) => setTimeout(r, 1000)); } return false; }
+let svcBusy = false;
+ipcMain.handle("svc:set", async (e, on) => {
+  if (!fromLocalFile(e)) return { ok: false, error: "denied" };
+  if (process.platform !== "win32" || !app.isPackaged) return { ok: false, error: "unsupported" };
+  if (svcBusy) return { ok: false, error: "busy" };
+  svcBusy = true;
+  const tmp = os.tmpdir(), cmdFile = path.join(tmp, "qm-service.cmd"), xmlFile = path.join(tmp, "qm-service.xml");
+  try {
+    if (on) {
+      if (cfg.viaService) return { ok: true };
+      if (cfg.mode !== "server") return { ok: false, error: "need_server" };
+      flushState();
+      const ud = app.getPath("userData");
+      copySvcData(ud, SVC_DIR);
+      try { const c = JSON.parse(fs.readFileSync(path.join(SVC_DIR, "config.json"), "utf8")); c.mode = "server"; delete c.viaService; delete c.host; fs.writeFileSync(path.join(SVC_DIR, "config.json"), JSON.stringify(c, null, 2)); } catch (x) {}
+      const xml = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>6</Priority><RestartOnFailure><Interval>PT1M</Interval><Count>99</Count></RestartOnFailure></Settings><Actions Context="Author"><Exec><Command>' + xmlEsc(process.execPath) + '</Command><Arguments>--service</Arguments></Exec></Actions></Task>';
+      fs.writeFileSync(xmlFile, "\ufeff" + xml, "utf16le");
+      fs.writeFileSync(cmdFile, '@echo off\r\nschtasks /Create /TN "' + SVC_TASK + '" /XML "' + xmlFile + '" /F\r\nif errorlevel 1 exit /b 1\r\nicacls "' + SVC_DIR + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T >nul\r\nschtasks /Run /TN "' + SVC_TASK + '"\r\n');
+      const port = cfg.port;
+      stopServer();
+      await new Promise((r) => setTimeout(r, 600));
+      const allowed = await runElevated(cmdFile);
+      const up = allowed && await svcWait(port, 25000);
+      if (!up) {
+        fs.writeFileSync(cmdFile, '@echo off\r\nschtasks /End /TN "' + SVC_TASK + '"\r\nschtasks /Delete /TN "' + SVC_TASK + '" /F\r\n');
+        if (allowed) await runElevated(cmdFile);
+        setImmediate(boot);
+        return { ok: false, error: allowed ? "svc_start" : "uac" };
+      }
+      cfg = Object.assign({}, cfg, { mode: "terminal", host: "127.0.0.1", viaService: true, background: true });
+      saveCfg(cfg); applyAutostart();
+      setImmediate(boot);
+      return { ok: true };
+    }
+    if (!cfg.viaService) return { ok: true };
+    fs.writeFileSync(cmdFile, '@echo off\r\nschtasks /End /TN "' + SVC_TASK + '"\r\nschtasks /Delete /TN "' + SVC_TASK + '" /F\r\n');
+    const allowed = await runElevated(cmdFile);
+    if (!allowed) return { ok: false, error: "uac" };
+    await new Promise((r) => setTimeout(r, 1500));
+    let sc = null; try { sc = JSON.parse(fs.readFileSync(path.join(SVC_DIR, "config.json"), "utf8")); } catch (x) {}
+    copySvcData(SVC_DIR, app.getPath("userData"));
+    cfg = Object.assign({}, loadCfg(), sc || {}, { mode: "server", host: "", viaService: false });
+    delete cfg.viaService;
+    saveCfg(cfg); applyAutostart();
+    setImmediate(boot);
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: String(err && err.message || err) };
+  } finally { svcBusy = false; }
+});
+
 /* ---------- lifecycle ---------- */
 app.on("second-instance", () => { try { showWin(); if (win && !win.isDestroyed()) { win.setAlwaysOnTop(true); win.focus(); setTimeout(() => { try { win.setAlwaysOnTop(false); } catch (e) {} }, 400); } } catch (e) {} });
 if (GOT_LOCK) process.on("exit", () => { try { flushState(); } catch (e) {} });
@@ -1112,11 +1198,13 @@ app.on("before-quit", () => { quitting = true; try { flushState(); } catch (e) {
 
 if (GOT_LOCK) app.whenReady().then(() => {
   Menu.setApplicationMenu(null);
+  if (SERVICE) { bootService(); return; }
   boot();
   app.on("activate", () => { if (BrowserWindow.getAllWindows().length === 0) boot(); });
 });
 
 app.on("window-all-closed", () => {
+  if (SERVICE) return;   // the headless service has no windows (only a hidden PDF one that comes and goes)
   // with the tray active the window is only hidden, so this fires when we really are done
   stopServer();
   if (process.platform !== "darwin") app.quit();
