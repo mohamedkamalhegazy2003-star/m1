@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Service</title>
+<style>
+:root{--bg:#f4f5f9;--card:#fff;--tx:#1b1d2a;--mu:#6b6f85;--bd:#e1e3ec;--ac:#ef3e4f}
+@media(prefers-color-scheme:dark){:root{--bg:#0f1020;--card:#191a30;--tx:#eceefa;--mu:#9a9db8;--bd:#2c2e4d}}
+*{box-sizing:border-box}body{margin:0;font:15px/1.7 "Segoe UI",Tahoma,system-ui,sans-serif;background:var(--bg);color:var(--tx);padding:40px 16px}
+.w{max-width:620px;margin:0 auto}.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:22px}
+h1{font-size:21px;margin:0 0 8px}p{color:var(--mu);margin:0 0 12px}.cmd{direction:ltr;text-align:left;font-family:Consolas,monospace;font-size:13px;background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:8px 10px;margin:6px 0 14px;user-select:all}
+button{margin:6px 0 0;margin-inline-end:8px;border:0;border-radius:8px;padding:10px 18px;font:inherit;font-weight:600;cursor:pointer;background:var(--ac);color:#fff}button.o{background:transparent;color:var(--tx);border:1px solid var(--bd)}
+small{display:block;color:var(--mu);margin-top:10px}
+</style></head><body><div class="w"><div class="card">
+<h1>خدمة ويندوز غير شغالة · The Windows service is not running</h1>
+<p>البرنامج يتصل بالخدمة التي تحمل بياناتك، وهي متوقفة الآن (غالبًا بعد تحديث البرنامج). · The program connects to the service that holds your data, and it is stopped (usually after an update).</p>
+<p>لتشغيلها: افتح موجّه الأوامر كمسؤول ونفّذ · To start it, open Command Prompt as administrator and run:</p>
+<div class="cmd">schtasks /Run /TN QuotationManagementService</div>
+<p>أو أعد تشغيل الجهاز. ثم اضغط «إعادة المحاولة». · Or restart the PC, then press Retry.</p>
+<button id="r">إعادة المحاولة · Retry</button>
+<button class="o" id="l">استخدام بيانات هذا الجهاز · Use this PC's own data</button>
+<small>الزر الثاني يرجع للوضع العادي بدون خدمة، ويأخذ بيانات الخدمة إن كانت أحدث من بيانات الجهاز. · The second button returns to normal mode without the service, and takes the service's data if it is newer than this PC's own.</small>
+</div></div>
+<script>document.getElementById("r").onclick=function(){api.svcRetry()};document.getElementById("l").onclick=function(){if(confirm("استخدام بيانات هذا الجهاز بدون خدمة؟ · Use this PC's data without the service?"))api.svcLocal()};</script>
+</body></html>

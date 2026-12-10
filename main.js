@@ -890,6 +890,7 @@ function createWindow() {
     if (!isMain || code === -3) return; // -3 = aborted by a newer navigation
     if (url && url.indexOf("file:") === 0) return;
     // started with Windows: the network may not be up yet - keep retrying quietly for about a minute before showing an error
+    if (cfg.viaService) { try { win.show(); win.loadFile(path.join(APP_DIR, "svcdown.html")); } catch (x) {} return; }
     if (cfg.mode === "terminal" && cfg.host && (netTries = (netTries || 0) + 1) <= 20) { setTimeout(() => { try { if (win && !win.isDestroyed()) win.loadURL("http://" + cfg.host + ":" + cfg.port + "/"); } catch (x) {} }, 3000); return; }
     showSetup(desc + " (" + url + ")");
   });
@@ -930,6 +931,13 @@ async function boot() {
       w.show();
       showSetup("Cannot start the server on port " + cfg.port + ": " + e.message);
     }
+  } else if (cfg.mode === "terminal" && cfg.host && cfg.viaService) {
+    stopServer();
+    // the data lives in the Windows service: make sure it is up (try to start it once), otherwise explain instead of showing a blank window
+    let st = await svcStatus(cfg.port);
+    if (!st) { try { require("child_process").execFile("schtasks.exe", ["/Run", "/TN", SVC_TASK], { windowsHide: true }, () => {}); } catch (e) {} st = await svcWait(cfg.port, 15000); }
+    if (st) w.loadURL("http://127.0.0.1:" + cfg.port + "/");
+    else { w.show(); w.loadFile(path.join(APP_DIR, "svcdown.html")); }
   } else if (cfg.mode === "terminal" && cfg.host) {
     stopServer();
     w.loadURL("http://" + cfg.host + ":" + cfg.port + "/");
@@ -961,6 +969,7 @@ ipcMain.handle("cfg:set", async (e, c) => {
   let host = String((c && c.host) || "").trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "").replace(/:\d+$/, "");
   if (mode === "terminal" && !host) return { ok: false, error: "host" };
   cfg = Object.assign({}, cfg, { mode, port, host: mode === "terminal" ? host : "" });
+  delete cfg.viaService;   // choosing a mode by hand leaves the service mode
   saveCfg(cfg);
   setImmediate(boot);
   return { ok: true };
@@ -1155,6 +1164,20 @@ function svcStatus(port) {   // the service's answer to "is anybody registered?"
 async function svcWait(port, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const st = await svcStatus(port); if (st) return st; await new Promise((r) => setTimeout(r, 1000)); } return null; }
 const jsonRev = (f) => { try { return Number(JSON.parse(fs.readFileSync(f, "utf8")).rev) || 0; } catch (e) { return -1; } };
 let svcBusy = false;
+ipcMain.handle("svc:retry", (e) => { if (!fromLocalFile(e)) return false; setImmediate(boot); return true; });
+ipcMain.handle("svc:local", (e) => {
+  if (!fromLocalFile(e)) return false;
+  const udir = app.getPath("userData");
+  let sc = null; try { sc = JSON.parse(fs.readFileSync(path.join(SVC_DIR, "config.json"), "utf8")); } catch (x) {}
+  try {
+    if (jsonRev(path.join(SVC_DIR, "data.json")) > jsonRev(path.join(udir, "data.json"))) copySvcData(SVC_DIR, udir);   // only when the service really has newer data
+  } catch (x) {}
+  cfg = Object.assign({}, loadCfg(), sc || {}, { mode: "server", host: "" });
+  delete cfg.viaService;
+  saveCfg(cfg); applyAutostart();
+  setImmediate(boot);
+  return true;
+});
 /* lets the service open backups that were made with the user's own key (one UAC question) */
 ipcMain.handle("svc:fixkey", async (e) => {
   if (!fromLocalFile(e) || !cfg.viaService || process.platform !== "win32") return { ok: false, error: "unsupported" };
@@ -1189,7 +1212,7 @@ ipcMain.handle("svc:set", async (e, on) => {
       }
       try { fs.writeFileSync(path.join(SVC_DIR, "backup.key"), JSON.stringify({ v: 1, enc: "plain", k: backupKey().toString("base64") }), { mode: 0o600 }); } catch (x) {}   // the service runs as SYSTEM and cannot open a key that Windows locked to the user
       try { const c = JSON.parse(fs.readFileSync(path.join(SVC_DIR, "config.json"), "utf8")); c.mode = "server"; delete c.viaService; delete c.host; fs.writeFileSync(path.join(SVC_DIR, "config.json"), JSON.stringify(c, null, 2)); } catch (x) {}
-      const xml = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>6</Priority><RestartOnFailure><Interval>PT1M</Interval><Count>99</Count></RestartOnFailure></Settings><Actions Context="Author"><Exec><Command>' + xmlEsc(process.execPath) + '</Command><Arguments>--service</Arguments></Exec></Actions></Task>';
+      const xml = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger><TimeTrigger><StartBoundary>2020-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT5M</Interval></Repetition></TimeTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>6</Priority><RestartOnFailure><Interval>PT1M</Interval><Count>99</Count></RestartOnFailure></Settings><Actions Context="Author"><Exec><Command>' + xmlEsc(process.execPath) + '</Command><Arguments>--service</Arguments></Exec></Actions></Task>';
       fs.writeFileSync(xmlFile, "\ufeff" + xml, "utf16le");
       fs.writeFileSync(cmdFile, '@echo off\r\nschtasks /Create /TN "' + SVC_TASK + '" /XML "' + xmlFile + '" /F\r\nif errorlevel 1 exit /b 1\r\nicacls "' + SVC_DIR + '" /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" /T >nul\r\nschtasks /Run /TN "' + SVC_TASK + '"\r\n');
       const port = cfg.port;

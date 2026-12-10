@@ -20,5 +20,7 @@ contextBridge.exposeInMainWorld("api", {
   refocus: () => ipcRenderer.send("win:refocus"),
   showFile: (p) => ipcRenderer.invoke("file:show", p),
   setService: (on) => ipcRenderer.invoke("svc:set", on),
-  fixServiceKey: () => ipcRenderer.invoke("svc:fixkey")
+  fixServiceKey: () => ipcRenderer.invoke("svc:fixkey"),
+  svcRetry: () => ipcRenderer.invoke("svc:retry"),
+  svcLocal: () => ipcRenderer.invoke("svc:local")
 });
