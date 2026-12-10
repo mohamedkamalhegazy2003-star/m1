@@ -1143,9 +1143,17 @@ ipcMain.on("win:refocus", () => { try { if (win && !win.isDestroyed()) { win.blu
 
 /* ---------- Windows service (server runs at boot, before sign-in) ---------- */
 const SVC_FILES = ["config.json", "data.json", "users.json", "activity.json", "failed.json", "backup.key", "backups"];
+let svcCopyErr = [];
 function copySvcData(from, to) {
+  svcCopyErr = [];
   fs.mkdirSync(to, { recursive: true });
-  SVC_FILES.forEach((n) => { try { const a = path.join(from, n); if (fs.existsSync(a)) fs.cpSync(a, path.join(to, n), { recursive: true, force: true }); } catch (e) {} });
+  SVC_FILES.forEach((n) => {
+    const a = path.join(from, n), b = path.join(to, n);
+    if (!fs.existsSync(a)) return;
+    try { fs.cpSync(a, b, { recursive: true, force: true }); return; } catch (e) { svcCopyErr.push(n + ": " + (e && e.message || e)); }
+    try { if (fs.statSync(a).isFile()) { fs.writeFileSync(b, fs.readFileSync(a)); svcCopyErr.pop(); } } catch (e) { svcCopyErr.push(n + " (retry): " + (e && e.message || e)); }
+  });
+  if (svcCopyErr.length) { try { fs.appendFileSync(path.join(from === SVC_DIR ? to : from, "svc-copy.log"), new Date().toISOString() + " " + svcCopyErr.join(" | ") + "\n"); } catch (e) {} }
 }
 const xmlEsc = (x) => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 /* runs a .cmd file with administrator rights (Windows shows the UAC question); resolves true when it was allowed and finished */
@@ -1208,8 +1216,9 @@ ipcMain.handle("svc:set", async (e, on) => {
       copySvcData(ud, SVC_DIR);
       for (const n of ["data.json", "users.json"]) {
         const a = path.join(ud, n), b = path.join(SVC_DIR, n);
-        if (fs.existsSync(a) && (!fs.existsSync(b) || fs.statSync(a).size !== fs.statSync(b).size)) { setImmediate(boot); return { ok: false, error: "copy_" + n }; }
+        if (fs.existsSync(a) && (!fs.existsSync(b) || fs.statSync(a).size !== fs.statSync(b).size)) { setImmediate(boot); return { ok: false, error: "copy_" + n + " " + svcCopyErr.join(" | ") }; }
       }
+      if (hadUsers && !fs.existsSync(path.join(ud, "data.json"))) { setImmediate(boot); return { ok: false, error: "no_data_file in " + ud }; }
       try { fs.writeFileSync(path.join(SVC_DIR, "backup.key"), JSON.stringify({ v: 1, enc: "plain", k: backupKey().toString("base64") }), { mode: 0o600 }); } catch (x) {}   // the service runs as SYSTEM and cannot open a key that Windows locked to the user
       try { const c = JSON.parse(fs.readFileSync(path.join(SVC_DIR, "config.json"), "utf8")); c.mode = "server"; delete c.viaService; delete c.host; fs.writeFileSync(path.join(SVC_DIR, "config.json"), JSON.stringify(c, null, 2)); } catch (x) {}
       const xml = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger><TimeTrigger><StartBoundary>2020-01-01T00:00:00</StartBoundary><Enabled>true</Enabled><Repetition><Interval>PT5M</Interval></Repetition></TimeTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>6</Priority><RestartOnFailure><Interval>PT1M</Interval><Count>99</Count></RestartOnFailure></Settings><Actions Context="Author"><Exec><Command>' + xmlEsc(process.execPath) + '</Command><Arguments>--service</Arguments></Exec></Actions></Task>';
