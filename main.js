@@ -894,6 +894,7 @@ async function bootService() {
   cfg = loadCfg(); cfg.mode = "server";
   try {
     loadState(); loadUsers(); loadActivity();
+    try { const sz = (n) => { try { return fs.statSync(path.join(SVC_DIR, n)).size; } catch (e) { return -1; } }; fs.appendFileSync(path.join(SVC_DIR, "service.log"), new Date().toISOString() + " start dir=" + app.getPath("userData") + " data.json=" + sz("data.json") + " users.json=" + sz("users.json") + " users=" + users.length + " rev=" + state.rev + "\n"); } catch (x) {}
     for (let i = 0; ; i++) { try { await startServer(cfg.port); break; } catch (er) { if (i >= 30 || !er || er.code !== "EADDRINUSE") throw er; await new Promise((r) => setTimeout(r, 2000)); } }
   } catch (e) { try { fs.appendFileSync(path.join(SVC_DIR, "service.log"), new Date().toISOString() + " " + (e && e.stack || e) + "\n"); } catch (x) {} app.exit(1); }
 }
@@ -1133,13 +1134,14 @@ function runElevated(cmdFile) {
     require("child_process").execFile("powershell.exe", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", "Start-Process -FilePath 'cmd.exe' -ArgumentList '/c','\"" + q + "\"' -Verb RunAs -Wait -WindowStyle Hidden"], { windowsHide: true }, (err) => resolve(!err));
   });
 }
-function svcUp(port) {
+function svcStatus(port) {   // the service's answer to "is anybody registered?" (null = not reachable)
   return new Promise((resolve) => {
-    const rq = http.get({ host: "127.0.0.1", port, path: "/api/auth/status", timeout: 2500 }, (r) => { r.resume(); resolve(r.statusCode > 0 && r.statusCode < 500); });
-    rq.on("error", () => resolve(false)); rq.on("timeout", () => { rq.destroy(); resolve(false); });
+    const rq = http.get({ host: "127.0.0.1", port, path: "/api/auth/status", timeout: 2500 }, (r) => { let b = ""; r.on("data", (d) => { b += d; }); r.on("end", () => { try { resolve(JSON.parse(b)); } catch (e) { resolve(r.statusCode < 500 ? {} : null); } }); });
+    rq.on("error", () => resolve(null)); rq.on("timeout", () => { rq.destroy(); resolve(null); });
   });
 }
-async function svcWait(port, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { if (await svcUp(port)) return true; await new Promise((r) => setTimeout(r, 1000)); } return false; }
+async function svcWait(port, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const st = await svcStatus(port); if (st) return st; await new Promise((r) => setTimeout(r, 1000)); } return null; }
+const jsonRev = (f) => { try { return Number(JSON.parse(fs.readFileSync(f, "utf8")).rev) || 0; } catch (e) { return -1; } };
 let svcBusy = false;
 ipcMain.handle("svc:set", async (e, on) => {
   if (!fromLocalFile(e)) return { ok: false, error: "denied" };
@@ -1153,7 +1155,14 @@ ipcMain.handle("svc:set", async (e, on) => {
       if (cfg.mode !== "server") return { ok: false, error: "need_server" };
       flushState();
       const ud = app.getPath("userData");
+      const hadUsers = Array.isArray(users) && users.length > 0;
+      try { copySvcData(ud, path.join(ud, "pre-service-" + new Date().toISOString().replace(/[:.]/g, "-"))); } catch (x) {}   // safety copy of the original data, never touched afterwards
       copySvcData(ud, SVC_DIR);
+      for (const n of ["data.json", "users.json"]) {
+        const a = path.join(ud, n), b = path.join(SVC_DIR, n);
+        if (fs.existsSync(a) && (!fs.existsSync(b) || fs.statSync(a).size !== fs.statSync(b).size)) { setImmediate(boot); return { ok: false, error: "copy_" + n }; }
+      }
+      try { fs.writeFileSync(path.join(SVC_DIR, "backup.key"), JSON.stringify({ v: 1, enc: "plain", k: backupKey().toString("base64") }), { mode: 0o600 }); } catch (x) {}   // the service runs as SYSTEM and cannot open a key that Windows locked to the user
       try { const c = JSON.parse(fs.readFileSync(path.join(SVC_DIR, "config.json"), "utf8")); c.mode = "server"; delete c.viaService; delete c.host; fs.writeFileSync(path.join(SVC_DIR, "config.json"), JSON.stringify(c, null, 2)); } catch (x) {}
       const xml = '<?xml version="1.0" encoding="UTF-16"?>\r\n<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task"><Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers><Principals><Principal id="Author"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals><Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>6</Priority><RestartOnFailure><Interval>PT1M</Interval><Count>99</Count></RestartOnFailure></Settings><Actions Context="Author"><Exec><Command>' + xmlEsc(process.execPath) + '</Command><Arguments>--service</Arguments></Exec></Actions></Task>';
       fs.writeFileSync(xmlFile, "\ufeff" + xml, "utf16le");
@@ -1162,12 +1171,13 @@ ipcMain.handle("svc:set", async (e, on) => {
       stopServer();
       await new Promise((r) => setTimeout(r, 600));
       const allowed = await runElevated(cmdFile);
-      const up = allowed && await svcWait(port, 25000);
+      const st = allowed ? await svcWait(port, 25000) : null;
+      const up = !!st && !(hadUsers && st.setup);   // the service must see the existing accounts, otherwise it would start empty
       if (!up) {
         fs.writeFileSync(cmdFile, '@echo off\r\nschtasks /End /TN "' + SVC_TASK + '"\r\nschtasks /Delete /TN "' + SVC_TASK + '" /F\r\n');
         if (allowed) await runElevated(cmdFile);
         setImmediate(boot);
-        return { ok: false, error: allowed ? "svc_start" : "uac" };
+        return { ok: false, error: !allowed ? "uac" : st ? "svc_data" : "svc_start" };
       }
       cfg = Object.assign({}, cfg, { mode: "terminal", host: "127.0.0.1", viaService: true, background: true });
       saveCfg(cfg); applyAutostart();
@@ -1180,7 +1190,12 @@ ipcMain.handle("svc:set", async (e, on) => {
     if (!allowed) return { ok: false, error: "uac" };
     await new Promise((r) => setTimeout(r, 1500));
     let sc = null; try { sc = JSON.parse(fs.readFileSync(path.join(SVC_DIR, "config.json"), "utf8")); } catch (x) {}
-    copySvcData(SVC_DIR, app.getPath("userData"));
+    const udir = app.getPath("userData");
+    if (jsonRev(path.join(SVC_DIR, "data.json")) >= jsonRev(path.join(udir, "data.json"))) {   // never replace the PC's own data with an older / empty copy
+      copySvcData(SVC_DIR, udir);
+    } else {
+      ["backup.key", "backups"].forEach((n) => { try { const a = path.join(SVC_DIR, n); if (fs.existsSync(a)) fs.cpSync(a, path.join(udir, n), { recursive: true, force: true }); } catch (x) {} });
+    }
     cfg = Object.assign({}, loadCfg(), sc || {}, { mode: "server", host: "", viaService: false });
     delete cfg.viaService;
     saveCfg(cfg); applyAutostart();
