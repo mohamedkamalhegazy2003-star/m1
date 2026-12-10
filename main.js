@@ -22,7 +22,7 @@ let cfg = Object.assign({}, DEFAULT_CFG);
 let win = null;
 let tray = null;
 let quitting = false;
-let startHidden = false;   // the window now always opens at login; the server keeps running in the tray when it is closed
+let startHidden = HIDDEN;   // started by Windows at login ("--hidden"): run in the tray only, the window opens when the user asks (tray icon / shortcut)
 let server = null;
 let state = { rev: 0, data: null };
 
@@ -41,7 +41,7 @@ function saveCfg(c) {
 /* start with Windows, in the background (only meaningful for the installed app) */
 function applyAutostart() {
   if (!app.isPackaged) return;
-  try { app.setLoginItemSettings({ openAtLogin: !!(cfg.background && cfg.mode), args: [] }); } catch (e) {}
+  try { app.setLoginItemSettings({ openAtLogin: !!(cfg.background && cfg.mode), args: ["--hidden"] }); } catch (e) {}
 }
 
 /* ---------- shared data (lives on the server device only) ---------- */
@@ -850,10 +850,11 @@ function syncTray() {
 let netTries = 0;
 function createWindow() {
   if (win && !win.isDestroyed()) return win;
+  const quiet = !!(startHidden && cfg.mode && cfg.background);   // nothing to show at login: only the tray icon
   win = new BrowserWindow({
     width: 1280, height: 800, minWidth: 900, minHeight: 600,
     autoHideMenuBar: true,
-    show: !(startHidden && cfg.mode),
+    show: !quiet,
     icon: path.join(APP_DIR, "icon.png"),
     title: "Quotation Management",
     webPreferences: { contextIsolation: true, nodeIntegration: false, preload: path.join(__dirname, "preload.js") }
@@ -865,7 +866,7 @@ function createWindow() {
   win.on("closed", () => { win = null; });
   // Windows sometimes leaves the page without keyboard focus (after a native dialog, or when started at login): give it back
   win.on("focus", () => { try { win.webContents.focus(); } catch (e) {} });
-  win.once("ready-to-show", () => { if (!win.isVisible()) win.show(); win.focus(); });
+  win.once("ready-to-show", () => { if (quiet) return; if (!win.isVisible()) win.show(); win.focus(); });
   win.webContents.on("did-finish-load", () => { netTries = 0; try { if (win.isVisible()) { win.focus(); win.webContents.focus(); } } catch (e) {} });
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("did-fail-load", (e, code, desc, url, isMain) => {
