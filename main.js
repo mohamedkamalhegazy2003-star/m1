@@ -151,11 +151,23 @@ function encBackup(obj) {
   const ct = Buffer.concat([c.update(zlib.gzipSync(JSON.stringify(obj))), c.final()]);
   return Buffer.concat([Buffer.from("QMBK1"), iv, c.getAuthTag(), ct]);
 }
+/* extra keys (plain, base64) that the Windows service may also try, e.g. the key the user's own Windows account protected before the service existed */
+function extraKeys() {
+  try { const a = JSON.parse(fs.readFileSync(path.join(app.getPath("userData"), "backup.keys.json"), "utf8")); return (Array.isArray(a) ? a : []).map((k) => Buffer.from(String(k), "base64")).filter((b) => b.length === 32); } catch (e) { return []; }
+}
 function decBackup(buf) {
   if (buf.slice(0, 5).toString() === "QMBK1") {
-    const d = crypto.createDecipheriv("aes-256-gcm", backupKey(), buf.slice(5, 17));
-    d.setAuthTag(buf.slice(17, 33));
-    return JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(buf.slice(33)), d.final()])).toString("utf8"));
+    const keys = []; try { keys.push(backupKey()); } catch (e) {}
+    extraKeys().forEach((k) => keys.push(k));
+    let last = new Error("bad key");
+    for (const k of keys) {
+      try {
+        const d = crypto.createDecipheriv("aes-256-gcm", k, buf.slice(5, 17));
+        d.setAuthTag(buf.slice(17, 33));
+        return JSON.parse(zlib.gunzipSync(Buffer.concat([d.update(buf.slice(33)), d.final()])).toString("utf8"));
+      } catch (e) { last = e; }
+    }
+    throw last;
   }
   if (buf[0] === 0x1f && buf[1] === 0x8b) return JSON.parse(zlib.gunzipSync(buf).toString("utf8"));   // older, unencrypted copies
   return JSON.parse(buf.toString("utf8"));
@@ -1143,6 +1155,19 @@ function svcStatus(port) {   // the service's answer to "is anybody registered?"
 async function svcWait(port, ms) { const t0 = Date.now(); while (Date.now() - t0 < ms) { const st = await svcStatus(port); if (st) return st; await new Promise((r) => setTimeout(r, 1000)); } return null; }
 const jsonRev = (f) => { try { return Number(JSON.parse(fs.readFileSync(f, "utf8")).rev) || 0; } catch (e) { return -1; } };
 let svcBusy = false;
+/* lets the service open backups that were made with the user's own key (one UAC question) */
+ipcMain.handle("svc:fixkey", async (e) => {
+  if (!fromLocalFile(e) || !cfg.viaService || process.platform !== "win32") return { ok: false, error: "unsupported" };
+  const tmp = os.tmpdir(), kf = path.join(tmp, "qm-keys.json"), cmdFile = path.join(tmp, "qm-key.cmd");
+  try {
+    fs.writeFileSync(kf, JSON.stringify([backupKey().toString("base64")]), { mode: 0o600 });
+    const dst = path.join(SVC_DIR, "backup.keys.json");
+    fs.writeFileSync(cmdFile, '@echo off\r\ncopy /Y "' + kf + '" "' + dst + '" >nul\r\nif errorlevel 1 exit /b 1\r\nicacls "' + dst + '" /inheritance:r /grant:r "*S-1-5-18:F" "*S-1-5-32-544:F" >nul\r\ndel /F /Q "' + kf + '" >nul\r\n');
+    const ok = await runElevated(cmdFile);
+    try { fs.unlinkSync(kf); } catch (x) {}
+    return ok && fs.existsSync(dst) ? { ok: true } : { ok: false, error: "uac" };
+  } catch (err) { try { fs.unlinkSync(kf); } catch (x) {} return { ok: false, error: String(err && err.message || err) }; }
+});
 ipcMain.handle("svc:set", async (e, on) => {
   if (!fromLocalFile(e)) return { ok: false, error: "denied" };
   if (process.platform !== "win32" || !app.isPackaged) return { ok: false, error: "unsupported" };
