@@ -358,6 +358,13 @@ html:has(body.lo){background:#383843}body.lo{background:linear-gradient(180deg,#
 }
 @media(min-width:1100px){.qs .grid.g4{grid-template-columns:repeat(4,minmax(0,1fr))}}
 @media(max-width:700px){.qsum .gt b{font-size:26px}.lx{width:40px;height:40px}.qmain>.card,.qside>.qsum{padding:18px;border-radius:18px}}
+
+/* visible input borders v1.46.2 */
+:root{--ib:#454a63}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){--ib:#8d93b8}}
+:root[data-theme="dark"]{--ib:#8d93b8}
+.qs input:not([type=checkbox]):not([type=radio]),.qs select,.qs textarea,.qsum input[type=number]{border:1.5px solid var(--ib)!important;background:var(--card)}
+.qs input:not([type=checkbox]):focus,.qs select:focus,.qs textarea:focus,.qsum input[type=number]:focus{border-color:var(--ac)!important}
 </style></head><body>
 <aside id="side"></aside><div id="sdb"></div>
 <main><div id="tabs"></div><button class="btn o" id="mb">☰</button><div id="stb"></div><div id="v"></div></main>
@@ -1240,7 +1247,7 @@ function qform(re){var tb=cur(),dr=tb.draft,edit=!!dr.qid,ti=t(edit?"edit_q":"m_
  v('<h2>'+esc(ti)+'<span id="dfb"></span></h2><div id="qf" class="qx'+(re?"":" qin")+'"><div class="qmain">'+
  '<section class="card qs"><div class="qsh">'+QI('<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-7 8-7s8 3 8 7"/>')+'<span>'+esc(t("qs_by"))+'</span></div><div class="grid g4"><div><label>'+esc(t("f_by_name"))+'</label><input id="bn" dir="auto" value="'+esc(dr.by.name)+'"></div><div><label>'+esc(t("f_by_phone"))+'</label><input id="bp" type="tel" dir="ltr" value="'+esc(dr.by.phone)+'"></div><div><label>'+esc(t("q_date"))+'</label><input type="date" id="qd" dir="ltr" value="'+esc(dr.date||today)+'"></div><div><label>'+esc(t("valid_until"))+'</label><input type="date" id="vu" dir="ltr" value="'+esc(dr.valid)+'"></div></div></section>'+
  '<section class="card qs"><div class="qsh">'+QI('<path d="M3 21h18M5 21V7l7-4 7 4v14M9 9h1M14 9h1M9 13h1M14 13h1M10 21v-4h4v4"/>')+'<span>'+esc(t("qs_client"))+'</span></div><div class="grid">'+co+'<div><label>'+esc(t("c_client"))+'</label>'+cbox("client",(dr.clientId&&find(S.clients,dr.clientId)?find(S.clients,dr.clientId).name:dr.client))+'</div><div><label>'+esc(t("f_attn"))+'</label>'+cbox("attn",dr.attn,t("attn_ph"))+'</div></div></section>'+
- '<section class="card qs"><div class="qsh">'+QI('<path d="M21 8l-9-5-9 5v8l9 5 9-5zM3 8l9 5 9-5M12 13v8"/>')+'<span>'+esc(t("items"))+'</span><small class="qcnt">'+dr.lines.length+'</small></div><div class="lh"><span>#</span><span>'+esc(t("q_h_item"))+'</span><span>'+esc(t("q_h_qty"))+'</span><span>'+esc(t("q_h_price"))+'</span><span>'+esc(t("q_h_tot"))+'</span><span>'+esc(t("q_h_act"))+'</span></div><div id="ls">'+dr.lines.map(lineH).join("")+'</div><div class="qadd"><button class="btn o s" id="al" type="button">＋ '+esc(t("add_item"))+'</button><button class="btn s" id="anp" type="button" hidden></button></div></section>'+
+ '<section class="card qs"><div class="qsh">'+QI('<path d="M21 8l-9-5-9 5v8l9 5 9-5zM3 8l9 5 9-5M12 13v8"/>')+'<span>'+esc(t("items"))+'</span><small class="qcnt">'+dr.lines.length+'</small></div><div class="lh"><span>#</span><span>'+esc(t("q_h_item"))+'</span><span>'+esc(t("q_h_qty"))+'</span><span>'+esc(t("q_h_price"))+'</span><span>'+esc(t("q_h_tot"))+'</span><span>'+esc(t("q_h_act"))+'</span></div><div id="ls">'+dr.lines.map(lineH).join("")+'</div><div class="qadd"><button class="btn o s" id="al" type="button">'+esc(t("add_item"))+'</button><button class="btn s" id="anp" type="button" hidden></button></div></section>'+
  '<section class="card qs"><div class="qsh">'+QI('<path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/>')+'<span>'+esc(t("notes"))+'</span></div><textarea id="nt" rows="3" dir="auto">'+esc(dr.notes)+'</textarea></section>'+
  '</div><div class="qside"><section class="card qsum"><h3>'+esc(t("q_sum"))+'</h3><div class="sr"><span>'+esc(t("q_sub"))+'</span><b id="sb">0.00</b></div><div class="sr"><label class="txl"><input type="checkbox" id="txon"'+(dr.taxOn!==false?" checked":"")+'> <span>'+esc(t("tax_add"))+'</span> <input type="number" id="tx" min="0" step="any" dir="ltr" value="'+esc(dr.tax)+'"'+(dr.taxOn!==false?"":" disabled")+'><em>%</em></label><b id="tv">0.00</b></div><div class="gt"><span>'+esc(t("total"))+'</span><b id="tt">0.00</b></div></section><div class="qbar"><button class="btn" id="sv">'+esc(t(edit?"save_changes":"save_q"))+'</button>'+(REMOTE&&can("q_approve")?'<button class="btn o" type="button" id="sgb"></button><span id="sgp"></span>':"")+'</div></div></div>');
  dfb();
